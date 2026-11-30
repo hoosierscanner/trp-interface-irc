@@ -2055,6 +2055,17 @@ function setTagColor(tag, color) {
   try { localStorage.setItem('irc_tag_colors', JSON.stringify(tagColors)); } catch { /* storage blocked */ }
   renderTree();
 }
+/** How many custom colors are saved: [per-channel, per-tag]. */
+function customColorCounts() { return [Object.keys(chanColors).length, Object.keys(tagColors).length]; }
+/** Forget every custom channel and tag color (back to the automatic fire/law colors). Returns how many were cleared. */
+function resetAllColors() {
+  const [c, t] = customColorCounts();
+  chanColors = {};
+  tagColors = {};
+  try { localStorage.removeItem('irc_chan_colors'); localStorage.removeItem('irc_tag_colors'); } catch { /* storage blocked */ }
+  renderTree();
+  return c + t;
+}
 function chanTagColor(chanName) {
   const ch = channels.get(chanName);
   return ch && ch.tgid ? explicitTagColor(ch.tag) : null;
@@ -2243,6 +2254,23 @@ function optNote(text) {
 
 function fillColorsSection(body) {
   body.appendChild(optNote('Colors every talkgroup with that tag. A color set on one channel wins over its tag color, which wins over the automatic fire/law colors.'));
+  const [nChan, nTag] = customColorCounts();
+  const resetRow = document.createElement('div');
+  resetRow.className = 'tg-field';
+  const resetStatus = document.createElement('span');
+  resetStatus.className = 'tg-field-status';
+  const resetBtn = optButton('Reset all colors…', () => {
+    const [c, t] = customColorCounts();
+    if (!c && !t) return;
+    const what = [c && `${c} channel color${c === 1 ? '' : 's'}`, t && `${t} tag color${t === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
+    if (!window.confirm(`Clear ${what}?\n\nEvery talkgroup goes back to the automatic colors (fire red, law blue, the rest plain). This only affects this browser and can't be undone, though a file from Back up / move settings can restore it.`)) return;
+    resetAllColors();
+    openOptions();
+  });
+  if (!nChan && !nTag) { resetBtn.disabled = true; resetStatus.textContent = 'no custom colors set'; }
+  else resetStatus.textContent = `${nChan} channel, ${nTag} tag`;
+  resetRow.append(resetBtn, resetStatus);
+  body.appendChild(resetRow);
   const list = document.createElement('div');
   list.className = 'opt-list';
   const tags = allTags();

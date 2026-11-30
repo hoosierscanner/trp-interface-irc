@@ -48,7 +48,8 @@ plugin.
   browser). Fire talkgroups are red and law blue by default, from the talkgroup file's Tag. The swatches are the IBM Carbon
   categorical palette, a set for light themes and one for dark themes; a saved choice shows as the same slot in either.
 - **Options** (title bar, or the ⋯ menu on a phone): *Label colors by tag* colors every talkgroup with that tag (a
-  channel's own color wins over its tag's, which wins over the automatic ones); *Transcript server* sets the address
+  channel's own color wins over its tag's, which wins over the automatic ones; *Reset all colors…* clears every custom
+  channel and tag color after a confirmation); *Transcript server* sets the address
   (same as `/api`); *Back up / move settings* exports this browser's choices to a JSON file and imports them elsewhere.
 - **Commands**: `/join`, `/part`, `/list`, `/who`, `/whois`, `/topic`, `/fav`, `/scan`,
   `/scanner`, `/listen`, `/volume`, `/sync`, `/ignore`, `/unignore`, `/ops`, `/readall`, `/clear`, `/reconnect`, `/api`, `/stats`, `/nerd`, `/help`.

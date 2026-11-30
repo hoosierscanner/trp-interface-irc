@@ -34,6 +34,10 @@ the new work, in order. Each one passes a syntax check of the page's script; onl
   popup redraws on the recorder's `talkgroupEdited` (skipped while one of its boxes has focus).
 - **"Add new..." writes a new tag/group value** into that talkgroup's cell, so it shows up in the list for every
   talkgroup from then on. It asks twice (the value, then a confirmation) because that edits the recorder's file.
+- **Reset all colors…** (top of the Options colors section) asks with `window.confirm` (naming how many channel and tag
+  colors it will clear), then `resetAllColors()` empties `chanColors` / `tagColors`, removes `irc_chan_colors` and
+  `irc_tag_colors`, and redraws. It leaves every other setting alone, and is disabled when nothing is set. Test:
+  `tools/reset-colors.cjs` (headless Chrome against a live recorder; it seeds its own throwaway profile).
 - **Back up / move settings** exports every key matching `SETTINGS_KEY` (`irc_*`, `irc-*`, `nerd_mode`, `op_patterns`,
   `trp-theme`) except `irc_transcribe` (the transcript address is per machine). Import validates the file
   (`app: "trp-interface-irc"`, string values, keys matching the pattern), asks for confirmation, writes the keys and
