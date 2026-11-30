@@ -1473,6 +1473,109 @@ import { createSearch, safeSnippet } from "./search.js";
 import { talkerParts, talkersText } from "./talkers.js";
 
 // ══════════════════════════════════════════════════════════════
+// Settings sync
+// ══════════════════════════════════════════════════════════════
+// This page keeps its choices (label colors, favorites, ignores, groups, scanner, ...) in the browser's localStorage.
+// They are also mirrored to a small settings server on the recorder's machine (stacks/irc-settings: port 8087 of this
+// page's own host), so every browser shows the same ones. The server wins on load; a change made here is sent a moment
+// later, key by key, so two devices don't overwrite each other's other keys. If the server can't be reached the change
+// is remembered (irc_sync_dirty) and sent later. A server that has never been written takes this browser's choices as
+// the first copy. Per-machine keys (irc_transcribe, the theme) stay local. irc_sync_url = "off" turns it off, or a
+// http://host:port points elsewhere. This block runs before anything reads storage (top-level await, 2 s at most).
+const SYNC_KEY = /^(irc[_-].*|nerd_mode|op_patterns)$/;
+const SYNC_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url']);
+const syncable = (k) => SYNC_KEY.test(k) && !SYNC_SKIP.has(k);
+const syncState = { url: '', status: 'off', version: 0 };
+const syncStore = { get: Storage.prototype.getItem, set: Storage.prototype.setItem, remove: Storage.prototype.removeItem };
+const lsGet = (k) => { try { return syncStore.get.call(localStorage, k); } catch { return null; } };
+const lsKeys = () => { const out = []; try { for (let i = 0; i < localStorage.length; i++) out.push(localStorage.key(i)); } catch { /* storage blocked */ } return out; };
+let syncDirty = {};      // key -> 'set' | 'del': changed here, not yet on the server
+let syncTimer = null, syncBusy = false, syncRetry = 0;
+function syncBase() {
+  const v = (lsGet('irc_sync_url') || '').trim().replace(/\/+$/, '');
+  if (v === 'off') return '';
+  return /^https?:\/\/[^/\s]+$/.test(v) ? v : `${location.protocol}//${location.hostname}:8087`;
+}
+const syncSaveDirty = () => { try { syncStore.set.call(localStorage, 'irc_sync_dirty', JSON.stringify(syncDirty)); } catch { /* storage blocked */ } };
+function syncSchedule(ms) {
+  if (!syncState.url) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncFlush(); }, ms);
+}
+function syncMark(k, op) { syncDirty[k] = op; syncSaveDirty(); syncSchedule(800); }
+/** Send what changed here. keepalive: the page is going away. Resolves true when nothing is left to send. */
+async function syncFlush(keepalive = false) {
+  if (!syncState.url) return false;
+  clearTimeout(syncTimer);
+  if (syncBusy) { syncSchedule(300); return false; }
+  const keys = Object.keys(syncDirty);
+  if (!keys.length) return true;
+  const set = {}, remove = [], sent = {};
+  for (const k of keys) {
+    const v = syncDirty[k] === 'del' ? null : lsGet(k);
+    sent[k] = v;
+    if (v === null) remove.push(k); else set[k] = v;
+  }
+  syncBusy = true;
+  let to;
+  try {
+    const ctl = new AbortController();
+    to = setTimeout(() => ctl.abort(), 5000);
+    const r = await fetch(syncState.url + '/settings', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ set, remove }), signal: ctl.signal, keepalive });
+    if (r.status === 400) { syncState.status = 'rejected'; for (const k of keys) delete syncDirty[k]; syncSaveDirty(); return false; }  // can't ever be sent: don't retry forever
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    for (const k of keys) if (lsGet(k) === sent[k]) delete syncDirty[k];   // changed again meanwhile: stays for the next send
+    syncSaveDirty();
+    syncState.status = 'on'; syncState.version = d.version || syncState.version; syncRetry = 0;
+    if (Object.keys(syncDirty).length) syncSchedule(300);
+    return true;
+  } catch {
+    syncState.status = 'offline'; syncRetry = Math.min(syncRetry + 1, 6);
+    syncSchedule(Math.min(15000 * syncRetry, 120000));
+    return false;
+  } finally { clearTimeout(to); syncBusy = false; }
+}
+function syncNote() {
+  if (syncState.status === 'off') return 'Settings sync: off. Colors and the rest stay in this browser only.';
+  if (syncState.status === 'on') return `Settings sync: on (${syncState.url}, version ${syncState.version}). Colors, favorites, ignores and the rest are kept on the recorder's machine and follow you to any browser that opens this page. The theme and the transcript address stay per browser.`;
+  if (syncState.status === 'rejected') return `Settings sync: the server (${syncState.url}) refused a setting, so it is kept in this browser only.`;
+  return `Settings sync: the server (${syncState.url}) can't be reached. Changes are kept here and sent when it is back.`;
+}
+syncState.url = syncBase();
+if (syncState.url) {
+  try { syncDirty = JSON.parse(lsGet('irc_sync_dirty') || '{}') || {}; } catch { syncDirty = {}; }
+  try {
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 2000);
+    const r = await fetch(syncState.url + '/settings', { signal: ctl.signal, cache: 'no-store' });
+    clearTimeout(to);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    const remote = d && d.settings && typeof d.settings === 'object' ? d.settings : {};
+    syncState.version = d.version || 0;
+    if (!d.version) {
+      // Never written: this browser's choices become the shared ones.
+      for (const k of lsKeys()) if (syncable(k)) syncDirty[k] = 'set';
+      syncSaveDirty();
+    } else {
+      // The server wins, except for what was changed here and not sent yet.
+      for (const [k, v] of Object.entries(remote)) {
+        if (syncable(k) && !syncDirty[k] && typeof v === 'string' && lsGet(k) !== v) syncStore.set.call(localStorage, k, v);
+      }
+      for (const k of lsKeys()) if (syncable(k) && !(k in remote) && !syncDirty[k]) syncStore.remove.call(localStorage, k);
+    }
+    syncState.status = 'on';
+  } catch { syncState.status = 'offline'; }
+  // From here every change to a synced key is noticed and sent.
+  Storage.prototype.setItem = function (k, v) { syncStore.set.call(this, k, v); if (this === localStorage && syncable(String(k))) syncMark(String(k), 'set'); };
+  Storage.prototype.removeItem = function (k) { syncStore.remove.call(this, k); if (this === localStorage && syncable(String(k))) syncMark(String(k), 'del'); };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') syncFlush(true); });
+  addEventListener('pagehide', () => { syncFlush(true); });
+  if (Object.keys(syncDirty).length) syncSchedule(0); else if (syncState.status === 'offline') syncSchedule(15000);
+}
+
+// ══════════════════════════════════════════════════════════════
 // TODO — Enhancement ideas
 // ══════════════════════════════════════════════════════════════
 // [x] Favorite/pinned channels — star channels to pin at top of tree (localStorage)
@@ -2189,7 +2292,7 @@ function allTags() {
 // What "Back up / move settings" carries: this page's own browser-local choices (colors, favorites, ignores, names,
 // groups, scanner, listen, theme...). Not the transcript server address: that is per machine.
 const SETTINGS_KEY = /^(irc[_-].*|nerd_mode|op_patterns|trp-theme)$/;
-const SETTINGS_SKIP = new Set(['irc_transcribe']);
+const SETTINGS_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url']);
 function exportSettings() {
   const settings = {};
   try {
@@ -2263,7 +2366,7 @@ function fillColorsSection(body) {
     const [c, t] = customColorCounts();
     if (!c && !t) return;
     const what = [c && `${c} channel color${c === 1 ? '' : 's'}`, t && `${t} tag color${t === 1 ? '' : 's'}`].filter(Boolean).join(' and ');
-    if (!window.confirm(`Clear ${what}?\n\nEvery talkgroup goes back to the automatic colors (fire red, law blue, the rest plain). This only affects this browser and can't be undone, though a file from Back up / move settings can restore it.`)) return;
+    if (!window.confirm(`Clear ${what}?\n\nEvery talkgroup goes back to the automatic colors (fire red, law blue, the rest plain). ${syncState.status === 'on' ? 'The settings server keeps a daily backup, and this clears them in every browser that uses this page.' : 'This only affects this browser.'} It can't be undone from here, though a file from Back up / move settings can restore it.`)) return;
     resetAllColors();
     openOptions();
   });
@@ -2323,6 +2426,7 @@ function fillTranscriptSection(body) {
 }
 
 function fillBackupSection(body) {
+  body.appendChild(optNote(syncNote()));
   body.appendChild(optNote('Everything this page keeps in your browser (colors, favorites, ignores, renames kept here, groups, scanner, listen, theme) in one file, to move to another device or keep as a backup. The transcript server address is left out.'));
   const row = document.createElement('div');
   row.className = 'tg-field';
@@ -2341,6 +2445,7 @@ function fillBackupSection(body) {
     const n = Object.keys(r.settings).length;
     if (!window.confirm(`Load ${n} settings from this file${r.saved ? ' (saved ' + new Date(r.saved).toLocaleString() + ')' : ''}?\n\nThey replace the same settings in this browser; ones not in the file are kept. The page reloads.`)) return;
     try { for (const [k, v] of Object.entries(r.settings)) localStorage.setItem(k, v); } catch { status.textContent = 'storage is blocked'; status.style.color = 'var(--danger)'; return; }
+    await syncFlush();   // send the imported settings to the shared copy before the page reloads
     location.reload();
   });
   row.append(

@@ -73,3 +73,17 @@ the new work, in order. Each one passes a syntax check of the page's script; onl
 Copy `index.html` (plus the `.js` files beside it) into an interface folder as usual; no build. To check the layout
 in a browser without a recorder, the recorder client library (`/api/client.js`) must be reachable, so run it from a
 recorder-served interface port.
+
+## Settings sync (added after the notes above)
+
+- The block at the top of the module script (`SYNC_KEY`, `syncFlush`, ...) runs before anything reads storage (top-level
+  await, 2 s timeout) and mirrors every key matching `SYNC_KEY` (not `SYNC_SKIP`: `irc_transcribe`, `irc_sync_dirty`,
+  `irc_sync_url`; the theme isn't matched) to the settings server. Server wins on load, except for keys changed here and not
+  yet sent (`irc_sync_dirty`). A server that has never been written (`version` 0) takes this browser's keys as the first copy.
+  Changes go up 0.8 s after the last one, as a key-level `PATCH {set, remove}`, so devices don't overwrite each other's other
+  keys. `visibilitychange` / `pagehide` flush with `keepalive`. A 400 from the server drops the change (it can never be sent).
+- Not done: live updates in an open page when another device changes something (a reload picks it up); no per-user keys.
+  If this becomes per-user, the server keys everything by user id and the page sends the id.
+- Server: `stacks/irc-settings/server.py` on sad2 (not in this repo): stdlib Python, `GET/PATCH /settings`, writes only from
+  allowed page origins, atomic writes, one backup copy a day (30 kept). Test: `tools/settings-sync.cjs` against a throwaway
+  server on another port, never the real one.

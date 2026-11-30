@@ -51,6 +51,12 @@ plugin.
   channel's own color wins over its tag's, which wins over the automatic ones; *Reset all colors…* clears every custom
   channel and tag color after a confirmation); *Transcript server* sets the address
   (same as `/api`); *Back up / move settings* exports this browser's choices to a JSON file and imports them elsewhere.
+- **Settings sync**: the page mirrors its browser-local choices (colors, favorites, ignores, groups, scanner, ...) to a small
+  settings server on the recorder's machine (port 8087 of the page's own host; `stacks/irc-settings` on sad2), so every
+  browser shows the same ones. The server wins on load, changes go up key by key, and an unreachable server just means
+  they are kept in the browser and sent later. The theme and transcript address stay per browser. Options → *Back up /
+  move settings* shows its status. `irc_sync_url` in localStorage = `off` or `http://host:port` to turn it off or point it
+  elsewhere.
 - **Commands**: `/join`, `/part`, `/list`, `/who`, `/whois`, `/topic`, `/fav`, `/scan`,
   `/scanner`, `/listen`, `/volume`, `/sync`, `/ignore`, `/unignore`, `/ops`, `/readall`, `/clear`, `/reconnect`, `/api`, `/stats`, `/nerd`, `/help`.
 - The theme picker at the top switches between the themes (Ctrl+Shift+T cycles them; `?theme=matrix` in the address picks one, kept like a pick). Your own themes go in a `theme-local.js` beside `index.html`, which an upgrade never touches; [theme-local.example.js](https://github.com/trunk-reporter/trp-themes/blob/main/theme-local.example.js) is one to copy. The themes are [trp-themes](https://github.com/trunk-reporter/trp-themes) 1.0.0's, pared to the variables this page uses, with the default written into the page so it is styled before (or without) the engine; `node pare.mjs <this folder>` there refreshes them.
