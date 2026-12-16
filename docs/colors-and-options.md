@@ -84,6 +84,6 @@ recorder-served interface port.
   keys. `visibilitychange` / `pagehide` flush with `keepalive`. A 400 from the server drops the change (it can never be sent).
 - Not done: live updates in an open page when another device changes something (a reload picks it up); no per-user keys.
   If this becomes per-user, the server keys everything by user id and the page sends the id.
-- Server: `stacks/irc-settings/server.py` on sad2 (not in this repo): stdlib Python, `GET/PATCH /settings`, writes only from
+- Server: a `server.py` beside the recorder (not in this repo): stdlib Python, `GET/PATCH /settings`, writes only from
   allowed page origins, atomic writes, one backup copy a day (30 kept). Test: `tools/settings-sync.cjs` against a throwaway
   server on another port, never the real one.

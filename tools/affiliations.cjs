@@ -4,11 +4,22 @@
 // a live recorder that serves this interface (headless Chrome, throwaway profile).
 //
 //   docker run --rm --network host -v "$PWD/tools":/t --entrypoint sh zenika/alpine-chrome:with-puppeteer \
-//     -c 'cd /usr/src/app && cp /t/affiliations.cjs . && node affiliations.cjs http://127.0.0.1:8082/ MESA 10001 "S1-TECH 1" 10002 "S1-TECH 2"'
+//     -c 'cd /usr/src/app && cp /t/affiliations.cjs . && node affiliations.cjs <url> <system> <tg1> "<name1>" <tg2> "<name2>"'
 //
-// Exits 1 if any check fails.
+// <system> is a system's short name, and the two talkgroups are any two of it the page lists, each
+// given with the name the page shows for it. The radios moved between them are invented, so no real
+// radio or talkgroup is touched. Exits 1 if any check fails.
 const puppeteer = require('puppeteer');
 const [url, shortName, tg1, name1, tg2, name2] = process.argv.slice(2);
+if (!url || !shortName || !tg1 || !name1 || !tg2 || !name2) {
+  console.error('usage: affiliations.cjs <url> <system> <tg1> "<name1>" <tg2> "<name2>"');
+  process.exit(2);
+}
+/** A talkgroup's name as the message pane writes it. The page makes its own channel name from the
+ *  talkgroup's ("TAC 1" -> #TAC-1), so match the words with any one separator between them, and
+ *  refuse a longer name so #TAC-1 does not match #TAC-10. */
+const chanSrc = (name) => '#?' + name.trim().split(/[^A-Za-z0-9]+/).filter(Boolean)
+  .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^A-Za-z0-9]?') + '(?![A-Za-z0-9])';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fails = [];
 const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (!ok) fails.push(what); };
@@ -33,7 +44,7 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
     window.WebSocket.prototype = Real.prototype;
     Object.assign(window.WebSocket, Real);
     // Find a channel by its own label, however the page punctuates it: a talkgroup named
-    // "S1-TECH 1" becomes the channel #S1-TECH-1, and a loose match would also take #S1-TECH-10.
+    // "TAC 1" becomes the channel #TAC-1, and a loose match would also take #TAC-10.
     window.__norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
     window.__item = (name) => [...document.querySelectorAll('.channel-item')]
       .find((e) => {
@@ -105,7 +116,7 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   await p.evaluate((n) => window.__item(n).click(), name1);
   await sleep(700);
   let pane = await p.evaluate(() => document.querySelector('#messages').textContent.replace(/\s+/g, ' '));
-  check(/ZZTESTRADIO has left #?S1-TECH[- ]?1 for #?S1-TECH[- ]?2/.test(pane),
+  check(new RegExp(`ZZTESTRADIO has left ${chanSrc(name1)} for ${chanSrc(name2)}`).test(pane),
     'the part line says which channel it left for');
 
   await reveal(name2);
@@ -113,7 +124,7 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   await sleep(700);
   pane = await p.evaluate(() => document.querySelector('#messages').textContent.replace(/\s+/g, ' '));
   check(/ZZTESTRADIO has joined/.test(pane), '0.7.0 unitEvent affiliation joined the channel');
-  check(/from #?S1-TECH[- ]?1/.test(pane), 'the join line says which channel it came from');
+  check(new RegExp(`from ${chanSrc(name1)}`).test(pane), 'the join line says which channel it came from');
 
   // 6. A non-affiliation unit event must not join anything.
   await feed({ type: 'unitEvent', event: {
