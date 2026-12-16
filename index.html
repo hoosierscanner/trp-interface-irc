@@ -3735,6 +3735,10 @@ function resolveNick(systemId, unitId, alphaTag, source) {
 // MESSAGE RENDERING
 // ══════════════════════════════════════════════════════════════
 
+/** Kinds that show in their channel but never mark it unread, so the badge, the Unread section
+ *  and the tab title stay for what was said: a busy system moves many radios a minute. */
+const PRESENCE_KINDS = new Set(['join', 'part']);
+
 function addMsg(channel, msg, skipForward) {
   const state = channels.get(channel);
   if (!state) return;
@@ -3765,7 +3769,7 @@ function addMsg(channel, msg, skipForward) {
     const atBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 80;
     appendMsgDOM(msg);
     if (atBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
-  } else {
+  } else if (!PRESENCE_KINDS.has(msg.kind)) {
     channelUnread.set(channel, (channelUnread.get(channel) || 0) + 1);
     channelLastMsgTs.set(channel, Date.now());
     msg._unreadAt = Date.now();
@@ -5836,13 +5840,14 @@ function handleAffiliation(evt) {
   if (!ch) return;
   const jk = unitKey(systemId, unitId);
 
-  // Part the channel it was affiliated with
+  // Part the channel it was affiliated with, each line saying where the radio moved
   const oldChan = unitAffChannel.get(jk);
-  if (oldChan && oldChan !== chanName && channels.has(oldChan)) {
-    const oc = channels.get(oldChan);
+  const cameFrom = (oldChan && oldChan !== chanName && channels.has(oldChan)) ? oldChan : null;
+  if (cameFrom) {
+    const oc = channels.get(cameFrom);
     if (oc.users.delete(jk)) {
-      addMsg(oldChan, { ts: ts(), kind: 'part', text: `${nick} has left ${oldChan}` });
-      if (oldChan === activeChannel) renderNicklist();
+      addMsg(cameFrom, { ts: ts(), kind: 'part', text: `${nick} has left ${cameFrom} for ${chanName}` });
+      if (cameFrom === activeChannel) renderNicklist();
     }
   }
   unitAffChannel.set(jk, chanName);
@@ -5854,7 +5859,7 @@ function handleAffiliation(evt) {
     ch.users.set(jk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, affiliated: true, online: true });
     addMsg(chanName, {
       ts: ts(), kind: 'join',
-      text: `${nick} has joined ${chanName}${ch.tag ? ' [' + ch.tag + ']' : ''}`,
+      text: `${nick} has joined ${chanName}${ch.tag ? ' [' + ch.tag + ']' : ''}${cameFrom ? ' from ' + cameFrom : ''}`,
     });
   } else {
     u.online = true;
