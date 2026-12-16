@@ -1481,9 +1481,10 @@ import { talkerParts, talkersText } from "./talkers.js";
 // later, key by key, so two devices don't overwrite each other's other keys. If the server can't be reached the change
 // is remembered (irc_sync_dirty) and sent later. A server that has never been written takes this browser's choices as
 // the first copy. Per-machine keys (irc_transcribe, the theme) stay local. irc_sync_url = "off" turns it off, or a
-// http://host:port points elsewhere. This block runs before anything reads storage (top-level await, 2 s at most).
+// http://host:port points elsewhere. This block runs before anything reads storage (top-level await, 2 s at most),
+// but only where a server has answered before -- see irc_sync_offline.
 const SYNC_KEY = /^(irc[_-].*|nerd_mode|op_patterns)$/;
-const SYNC_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url']);
+const SYNC_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url', 'irc_sync_offline']);
 const syncable = (k) => SYNC_KEY.test(k) && !SYNC_SKIP.has(k);
 const syncState = { url: '', status: 'off', version: 0 };
 const syncStore = { get: Storage.prototype.getItem, set: Storage.prototype.setItem, remove: Storage.prototype.removeItem };
@@ -1545,13 +1546,28 @@ function syncNote() {
 syncState.url = syncBase();
 if (syncState.url) {
   try { syncDirty = JSON.parse(lsGet('irc_sync_dirty') || '{}') || {}; } catch { syncDirty = {}; }
-  try {
+  const syncFetch = async () => {
     const ctl = new AbortController();
     const to = setTimeout(() => ctl.abort(), 2000);
-    const r = await fetch(syncState.url + '/settings', { signal: ctl.signal, cache: 'no-store' });
-    clearTimeout(to);
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const d = await r.json();
+    try {
+      const r = await fetch(syncState.url + '/settings', { signal: ctl.signal, cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.json();
+    } finally { clearTimeout(to); }
+  };
+  // Whether a server answered here. A page served where none runs must not wait for one on every
+  // load: a port that drops rather than refuses costs the whole 2 s, and nothing below this line has
+  // run yet -- the page has not read a setting or even opened its connection to the recorder, so it
+  // sits on its bare markup saying "Connecting...". Per machine, so it is never synced or exported.
+  const syncSeen = (ok) => { try { if (ok) syncStore.remove.call(localStorage, 'irc_sync_offline'); else syncStore.set.call(localStorage, 'irc_sync_offline', '1'); } catch { /* storage blocked */ } };
+  if (lsGet('irc_sync_offline') === '1') {
+    // None answered last time. Ask in the background; if one is there now this is noted and the
+    // next load waits for it and takes its settings. Applying them now would fight what the page
+    // has already read.
+    syncState.status = 'offline';
+    syncFetch().then(() => syncSeen(true)).catch(() => {});
+  } else try {
+    const d = await syncFetch();
     const remote = d && d.settings && typeof d.settings === 'object' ? d.settings : {};
     syncState.version = d.version || 0;
     if (!d.version) {
@@ -1566,7 +1582,8 @@ if (syncState.url) {
       for (const k of lsKeys()) if (syncable(k) && !(k in remote) && !syncDirty[k]) syncStore.remove.call(localStorage, k);
     }
     syncState.status = 'on';
-  } catch { syncState.status = 'offline'; }
+    syncSeen(true);
+  } catch { syncState.status = 'offline'; syncSeen(false); }
   // From here every change to a synced key is noticed and sent.
   Storage.prototype.setItem = function (k, v) { syncStore.set.call(this, k, v); if (this === localStorage && syncable(String(k))) syncMark(String(k), 'set'); };
   Storage.prototype.removeItem = function (k) { syncStore.remove.call(this, k); if (this === localStorage && syncable(String(k))) syncMark(String(k), 'del'); };
@@ -2295,7 +2312,7 @@ function allTags() {
 // What "Back up / move settings" carries: this page's own browser-local choices (colors, favorites, ignores, names,
 // groups, scanner, listen, theme...). Not the transcript server address: that is per machine.
 const SETTINGS_KEY = /^(irc[_-].*|nerd_mode|op_patterns|trp-theme)$/;
-const SETTINGS_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url']);
+const SETTINGS_SKIP = new Set(['irc_transcribe', 'irc_sync_dirty', 'irc_sync_url', 'irc_sync_offline']);
 function exportSettings() {
   const settings = {};
   try {
