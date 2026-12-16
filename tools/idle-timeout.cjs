@@ -4,17 +4,21 @@
 // (headless Chrome, throwaway profile).
 //
 //   docker run --rm --network host -v "$PWD/tools":/t --entrypoint sh zenika/alpine-chrome:with-puppeteer \
-//     -c 'cd /usr/src/app && cp /t/idle-timeout.cjs . && node idle-timeout.cjs <url> <system> <tg> "<name>"'
+//     -c 'cd /usr/src/app && cp /t/idle-timeout.cjs . && node idle-timeout.cjs <url> <system> <tg1> "<name1>" <tg2> "<name2>"'
 //
-// <system> is a system's short name and <tg> any talkgroup of it the page lists, given with the name
-// the page shows. The radios are invented, so no real radio or talkgroup is touched. The page's
+// <system> is a system's short name and the two talkgroups are any two of it the page lists, each
+// given with the name the page shows (its alpha tag). NEITHER may be ignored on the recorder: an
+// ignored talkgroup writes no lines at all by design, so the line checks would fail for the wrong
+// reason and its channel is not even in the tree. The radios are invented, so no real radio or
+// talkgroup is touched; the first talkgroup is starred and then ignored in the throwaway browser
+// only (check 8 is what ignoring is supposed to do). The page's
 // settings sync is turned OFF in this browser before it loads: the cutoff is an `irc_*` key, so a
 // test that saved one would otherwise push it to the settings service and to every real browser.
 // Exits 1 if any check fails.
 const puppeteer = require('puppeteer');
-const [url, shortName, tg, tgName] = process.argv.slice(2);
-if (!url || !shortName || !tg || !tgName) {
-  console.error('usage: idle-timeout.cjs <url> <system> <tg> "<name>"');
+const [url, shortName, tg, tgName, tg2, tgName2] = process.argv.slice(2);
+if (!url || !shortName || !tg || !tgName || !tg2 || !tgName2) {
+  console.error('usage: idle-timeout.cjs <url> <system> <tg1> "<name1>" <tg2> "<name2>"');
   process.exit(2);
 }
 /** A talkgroup's name as the page writes it: "TAC 1" -> #TAC-1, without also matching #TAC-10. */
@@ -30,9 +34,14 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   const errs = [];
   p.on('pageerror', (e) => errs.push(String(e)));
 
-  await p.evaluateOnNewDocument(() => {
+  // Starred, so a removal must move the ★ Starred header count (check 10). Seeded in the same
+  // script that runs before the page, not a second one: registration order decides which runs first.
+  await p.evaluateOnNewDocument((seed) => {
     // Never let a throwaway browser's settings reach the settings service.
-    try { localStorage.setItem('irc_sync_url', 'off'); } catch {}
+    try {
+      localStorage.setItem('irc_sync_url', 'off');
+      for (const [k, v] of Object.entries(seed)) localStorage.setItem(k, v);
+    } catch {}
     window.__sent = [];
     const Real = window.WebSocket;
     window.WebSocket = function (...a) {
@@ -50,7 +59,7 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
         const l = e.querySelector('.chan-label');
         return l && window.__norm(l.textContent) === window.__norm(name);
       });
-  });
+  }, { irc_favorites: JSON.stringify([`${shortName}:${tg}`]) });
 
   await p.setViewport({ width: 1280, height: 900 });
   await p.goto(url, { waitUntil: 'domcontentloaded' });
@@ -78,7 +87,7 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   }
 
   const seeded = await p.evaluate(() => {
-    const out = { total: 0, bad: 0, stale: 0, worstAgeMs: 0, sample: null };
+    const out = { total: 0, bad: 0, stale: 0, borderline: 0, worstAgeMs: 0, sample: null };
     const now = Date.now();
     const idleMs = window._ircPresence.consts().idleMs;
     for (const name of window._ircPresence.channels()) {
@@ -91,9 +100,14 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
         }
         const age = now - u.lastSeen;
         if (age > out.worstAgeMs) out.worstAgeMs = age;
-        if (age >= idleMs) {
+        // Radios age while the page bootstraps: one seeded a few seconds under the cutoff is over it
+        // by the time this runs, and the next sweep takes it. Past the cutoff by more than one sweep
+        // interval is the cull actually having failed.
+        if (age >= idleMs + window._ircPresence.consts().sweepMs) {
           out.stale++;
           if (!out.sample) out.sample = { name, nick: u.nick, ageH: +(age / 3600000).toFixed(2) };
+        } else if (age >= idleMs) {
+          out.borderline++;
         }
       }
     }
@@ -101,7 +115,9 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   });
   check(seeded.total > 0, `radios were seeded into the user lists (got ${seeded.total})`);
   check(seeded.bad === 0, `every seeded radio has a numeric lastSeen (${seeded.bad} bad, sample ${JSON.stringify(seeded.sample)})`);
-  check(seeded.stale === 0, `no seeded radio is already past the cutoff (${seeded.stale} stale, oldest ${(seeded.worstAgeMs / 3600000).toFixed(2)} h, sample ${JSON.stringify(seeded.sample)})`);
+  check(seeded.stale === 0, `no seeded radio is past the cutoff by more than a sweep (${seeded.stale} stale,`
+    + ` ${seeded.borderline} aged over it since bootstrap, oldest ${(seeded.worstAgeMs / 3600000).toFixed(2)} h,`
+    + ` sample ${JSON.stringify(seeded.sample)})`);
 
   // 4. A radio affiliating now is stamped with now.
   const feed = (obj) => p.evaluate((o) => {
@@ -124,10 +140,170 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   }, 'ZZIDLERADIO');
   check(!!stamped, 'the radio that affiliated is in a user list');
   check(stamped && new RegExp(chanSrc(tgName)).test(stamped.chan), `it joined ${tgName} (got ${stamped && stamped.chan})`);
+  const visible = await p.evaluate((n) => { window.__norm(n); return true; }, tgName);
+  check(visible, 'the page is reachable for the tree checks');
   check(stamped && Math.abs(stamped.now - stamped.lastSeen) < 5000,
     `its lastSeen is now (off by ${stamped ? stamped.now - stamped.lastSeen : '?'} ms)`);
 
+  // ── The sweep ──
+  const age = (nick, byMs) => p.evaluate((n, by) => {
+    let hit = 0;
+    for (const name of window._ircPresence.channels()) {
+      for (const [, u] of window._ircPresence.users(name)) {
+        if (String(u.nick).startsWith(n)) { u.lastSeen = Date.now() - by; hit++; }
+      }
+    }
+    return hit;
+  }, nick, byMs);
+  const sweep = () => p.evaluate(() => window._ircPresence.sweep(Date.now()));
+  const findUser = (nick) => p.evaluate((n) => {
+    for (const name of window._ircPresence.channels()) {
+      for (const [, u] of window._ircPresence.users(name)) if (u.nick === n) return name;
+    }
+    return null;
+  }, nick);
+  const lines = (chan) => p.evaluate((c) => (window._ircPresence.lines(c) || []).slice(-30), chan);
+  const badgeOf = (name) => p.evaluate((n) => {
+    const el = window.__item(n);
+    return el ? (el.querySelector('.unread')?.textContent ?? null) : 'no item';
+  }, name);
+  const reveal = async (name) => {
+    await p.evaluate((n) => {
+      const i = document.getElementById('tree-search');
+      i.value = n;
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+    }, name);
+    await sleep(600);
+  };
+
+  const hasSweep = await p.evaluate(() => typeof (window._ircPresence || {}).sweep === 'function'
+    && typeof (window._ircPresence || {}).lines === 'function');
+  check(hasSweep, 'the handle offers sweep() and lines()');
+  if (!hasSweep) {
+    await browser.close();
+    console.log(`\n${fails.length} FAILED`);
+    process.exit(1);
+  }
+
+  // 6. A radio leaving a channel nobody is looking at must not mark it unread.
+  await reveal(tgName);
+  const badgeBefore = await badgeOf(tgName);
+  await reveal('');
+  await age('ZZIDLERADIO', 44100000 + 60000);
+  await sweep();
+  await sleep(400);
+  check(await findUser('ZZIDLERADIO') === null, 'the radio past the cutoff left the user list');
+  await reveal(tgName);
+  const badgeAfter = await badgeOf(tgName);
+  await reveal('');
+  check(badgeBefore === badgeAfter,
+    `the quit line left the unread badge alone (${JSON.stringify(badgeBefore)} -> ${JSON.stringify(badgeAfter)})`);
+
+  // 5. The line itself, as the channel records it and as the pane draws it.
+  const chanLines = await lines(stamped.chan);
+  const quit = chanLines.filter((l) => l.kind === 'quit');
+  check(quit.length > 0 && /ZZIDLERADIO has quit \(idle 12h 15m\)/.test(quit.map((l) => l.text).join(' | ')),
+    `the quit line names the radio and the cutoff (got ${JSON.stringify(quit.slice(-2))})`);
+
+  await reveal(tgName);
+  await p.evaluate((n) => window.__item(n).click(), tgName);
+  await sleep(700);
+  const pane = await p.evaluate(() => document.querySelector('#messages').textContent.replace(/\s+/g, ' '));
+  check(/ZZIDLERADIO has quit \(idle 12h 15m\)/.test(pane), 'the pane shows the quit line');
+
+  // 7. A sweep that empties a channel says so once, instead of flooding the scrollback.
+  for (let i = 1; i <= 20; i++) await affiliate(9990200 + i, `ZZBULK${String(i).padStart(2, '0')}`, tg, tgName);
+  await sleep(1200);
+  const bulkBefore = (await lines(stamped.chan)).length;
+  await age('ZZBULK', 44100000 + 60000);
+  await sweep();
+  await sleep(500);
+  const afterBulk = await lines(stamped.chan);
+  const added = afterBulk.slice(bulkBefore);
+  const bulkText = added.map((l) => l.text).join(' | ');
+  check(await findUser('ZZBULK01') === null, 'the twenty aged radios all left the user list');
+  check(added.filter((l) => l.kind === 'quit').length === 1,
+    `one line covers the whole sweep, not twenty (got ${added.filter((l) => l.kind === 'quit').length}: ${bulkText})`);
+  check(/20 radios have quit \(idle 12h 15m\)/.test(bulkText), `it counts them (got ${JSON.stringify(bulkText)})`);
+
+  // 9. A radio that aged out and comes back has no stale "from".
+  await affiliate(9990301, 'ZZRETURN', tg, tgName);
+  await sleep(700);
+  await age('ZZRETURN', 44100000 + 60000);
+  await sweep();
+  await sleep(400);
+  check(await findUser('ZZRETURN') === null, 'the returning radio left first');
+  await affiliate(9990301, 'ZZRETURN', tg2, tgName2);
+  await sleep(800);
+  const joinLine = (await lines(tgName2.startsWith('#') ? tgName2 : (await findUser('ZZRETURN')) || ''))
+    .filter((l) => l.kind === 'join' && /ZZRETURN/.test(l.text));
+  check(joinLine.length > 0, `the radio joined the second talkgroup (got ${JSON.stringify(joinLine)})`);
+  check(joinLine.length > 0 && !/ from /.test(joinLine[joinLine.length - 1].text),
+    `its join names no channel it came from (got ${JSON.stringify(joinLine.map((l) => l.text))})`);
+
+  // 10. The ★ Starred header counts the favorited channels' radios, so a removal must move it.
+  await p.evaluate(() => {
+    const el = [...document.querySelectorAll('.channel-item')]
+      .find((e) => /Starred/.test(e.querySelector('.chan-label')?.textContent || ''));
+    if (el) el.click();
+  });
+  await sleep(700);
+  const headerText = () => p.evaluate(() => document.getElementById('nicklist-header').textContent);
+  await affiliate(9990401, 'ZZSTARRED', tg, tgName);
+  await sleep(800);
+  const starBefore = await headerText();
+  await age('ZZSTARRED', 44100000 + 60000);
+  await sweep();
+  await sleep(500);
+  const starAfter = await headerText();
+  check(/Users \(\d+\/\d+\)/.test(starBefore) && starBefore !== starAfter,
+    `the Starred header followed the removal (${starBefore} -> ${starAfter})`);
+
   check(errs.length === 0, 'no page errors' + (errs.length ? ': ' + errs.slice(0, 3).join(' | ') : ''));
+
+  // 8. An ignored talkgroup swallows the line, but the radio must still go. Fresh page, first
+  //    talkgroup ignored here only.
+  const p2 = await browser.newPage();
+  const errs2 = [];
+  p2.on('pageerror', (e) => errs2.push(String(e)));
+  await p2.evaluateOnNewDocument((o) => {
+    try {
+      localStorage.setItem('irc_sync_url', 'off');
+      for (const [k, v] of Object.entries(o)) localStorage.setItem(k, v);
+    } catch {}
+    const Real = window.WebSocket;
+    window.WebSocket = function (...a) {
+      const ws = new Real(...a);
+      if (!window.__ws) window.__ws = ws;
+      return ws;
+    };
+    window.WebSocket.prototype = Real.prototype;
+    Object.assign(window.WebSocket, Real);
+  }, { irc_ignored: JSON.stringify([`${shortName}:${tg}`]) });
+  await p2.goto(url, { waitUntil: 'domcontentloaded' });
+  await p2.waitForFunction(() => document.querySelectorAll('.channel-item').length > 5, { timeout: 40000 });
+  await sleep(14000);
+  const ignoredChan = await p2.evaluate((c) => (window._ircPresence.channels().includes(c) ? c : null), stamped.chan);
+  await p2.evaluate((o) => {
+    window.__ws.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(o) }));
+  }, { type: 'unitEvent', event: {
+    system: 0, system_id: 1, short_name: shortName, site: 'test', site_id: 1,
+    unit: 9990501, tag: 'ZZIGNORED', talkgroup: Number(tg), alpha_tag: tgName,
+    emergency: false, time: Date.now() / 1000, kind: 'affiliation' } });
+  await sleep(900);
+  const beforeIgnored = await p2.evaluate((c) => (window._ircPresence.lines(c) || []).length, ignoredChan);
+  const inList = await p2.evaluate((c) => window._ircPresence.users(c).some(([, u]) => u.nick === 'ZZIGNORED'), ignoredChan);
+  check(inList, 'an ignored talkgroup still gets its affiliations (the radio is in its list)');
+  await p2.evaluate((c) => {
+    for (const [, u] of window._ircPresence.users(c)) if (u.nick === 'ZZIGNORED') u.lastSeen = Date.now() - 44100000 - 60000;
+  }, ignoredChan);
+  await p2.evaluate(() => window._ircPresence.sweep(Date.now()));
+  await sleep(400);
+  const stillThere = await p2.evaluate((c) => window._ircPresence.users(c).some(([, u]) => u.nick === 'ZZIGNORED'), ignoredChan);
+  const afterIgnored = await p2.evaluate((c) => (window._ircPresence.lines(c) || []).length, ignoredChan);
+  check(!stillThere, 'the radio left the ignored channel\'s list all the same');
+  check(beforeIgnored === afterIgnored, `no line was written to the ignored channel (${beforeIgnored} -> ${afterIgnored})`);
+  check(errs2.length === 0, 'no page errors on the ignored-channel page' + (errs2.length ? ': ' + errs2.slice(0, 2).join(' | ') : ''));
 
   await browser.close();
   console.log(fails.length ? `\n${fails.length} FAILED` : '\nall checks passed');

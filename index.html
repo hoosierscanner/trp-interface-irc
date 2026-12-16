@@ -3767,7 +3767,7 @@ function resolveNick(systemId, unitId, alphaTag, source) {
 
 /** Kinds that show in their channel but never mark it unread, so the badge, the Unread section
  *  and the tab title stay for what was said: a busy system moves many radios a minute. */
-const PRESENCE_KINDS = new Set(['join', 'part']);
+const PRESENCE_KINDS = new Set(['join', 'part', 'quit']);
 
 function addMsg(channel, msg, skipForward) {
   const state = channels.get(channel);
@@ -5907,6 +5907,36 @@ function handleAffiliation(evt) {
   if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicklist();
 }
 
+/** Every channel's user list against the clock: a radio nobody has heard for the cutoff leaves, and
+ *  the greying of the ones that stay is brought up to date. One line per radio that goes, or a
+ *  single line when a channel loses a crowd at once -- a laptop waking after half a day would
+ *  otherwise write thousands and push every channel's scrollback out. */
+function runIdleSweep(now = Date.now()) {
+  const cutoff = idleMs();
+  const label = idleLabel(cutoff);
+  let touched = false;
+  for (const [chanName, ch] of channels) {
+    if (!ch.users || !ch.users.size) continue;
+    const { removed, changed } = sweepUsers(ch.users, now, cutoff);
+    if (!removed.length && !changed) continue;
+    touched = true;
+    for (const [uk] of removed) {
+      // Forget where it was, so a radio that comes back joins clean instead of "from" a channel it
+      // left hours ago.
+      if (unitAffChannel.get(uk) === chanName) unitAffChannel.delete(uk);
+    }
+    if (removed.length > BULK_LINE_LIMIT) {
+      addMsg(chanName, { ts: ts(), kind: 'quit', text: `${removed.length} radios have quit (idle ${label})` });
+    } else {
+      for (const [, user] of removed) {
+        addMsg(chanName, { ts: ts(), kind: 'quit', text: `${user.nick} has quit (idle ${label})` });
+      }
+    }
+    if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicklist();
+  }
+  if (touched) renderTree();
+}
+
 
 // ══════════════════════════════════════════════════════════════
 // INPUT HANDLING — IRC commands
@@ -7035,6 +7065,9 @@ listenVolEl.value = listenVolume;
 listenVolEl.addEventListener('input', () => setLiveVolume(listenVolEl.value));
 updateListenUI();
 
+// Every five minutes: radios nobody has heard for the cutoff leave their channels.
+setInterval(() => runIdleSweep(), SWEEP_MS);
+
 // Four times a second: quiet players go, the speaker marks and the ♪ count follow nowPlaying.
 setInterval(() => {
   if (!liveListening) return;
@@ -7083,6 +7116,8 @@ window._ircPresence = {
   consts: () => ({ idleMs: idleMs(), offlineMs: OFFLINE_MS, sweepMs: SWEEP_MS, label: idleLabel(idleMs()) }),
   channels: () => [...channels.keys()],
   users: (chanName) => [...(channels.get(chanName)?.users ?? new Map())],
+  lines: (chanName) => (channels.get(chanName)?.messages ?? []).map((m) => ({ kind: m.kind, text: m.text })),
+  sweep: (now) => runIdleSweep(now),
 };
 
 rec.on('state', (m) => {
