@@ -1471,6 +1471,10 @@ import { TrunkClient, LivePlayer, systemName } from "/api/client.js";
 import { unreadList, stepUnread, tabTitle } from "./unread.js";
 import { createSearch, safeSnippet } from "./search.js";
 import { talkerParts, talkersText } from "./talkers.js";
+import {
+  IDLE_DEFAULT_MS, IDLE_MIN_MS, IDLE_MAX_MS, OFFLINE_MS, SWEEP_MS, BULK_LINE_LIMIT,
+  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers,
+} from "./presence.js";
 
 // ══════════════════════════════════════════════════════════════
 // Settings sync
@@ -1637,6 +1641,15 @@ const TYPING_DURATION = 3000;    // ms
 // Units matching any pattern get @ (op) status in the nicklist.
 // Edit here or use /ops at runtime. Stored in localStorage.
 const DEFAULT_OP_PATTERNS = 'LocutionLCD,\\dCOM,CHF,CAPT,BATT,Desk';
+
+// ── How long a quiet radio stays in a channel's user list ──
+// The cutoff is a setting (Options, "Radios in the user list"); presence.js holds the rules and the
+// bounds. An `irc_*` key, so the settings service carries it to every browser.
+function idleMs() {
+  let stored = null;
+  try { stored = localStorage.getItem('irc_idle_minutes'); } catch { /* storage blocked */ }
+  return clampIdle(parseIdle(stored) ?? IDLE_DEFAULT_MS);
+}
 
 // ── Nick color palette ──
 const NICK_COLORS = [
@@ -5224,7 +5237,9 @@ async function bootstrapUnits() {
   let seeded = 0;
   let userCount = 0;
   let offlineCount = 0;
-  const nowS = Date.now() / 1000;
+  let staleCount = 0;
+  const nowMs = Date.now();
+  const cutoff = idleMs();
   for (const sys of systemNames.keys()) {
     let res;
     try {
@@ -5244,16 +5259,21 @@ async function bootstrapUnits() {
       const ch = channels.get(chanName);
       if (!ch) continue;
 
+      // Not heard within the cutoff: it has gone home. Left out rather than added and swept, so
+      // no quit line is written for a radio this page never showed.
+      const lastSeen = (u.last || 0) * 1000;
+      if (isIdle(lastSeen, nowMs, cutoff)) { staleCount++; continue; }
+
       const nick = resolveNick(sys, u.unit, u.alias);
       const role = roleForNick(nick);
       const prefix = role === 'op' ? '@' : '';
-      // Online: not deregistered, and heard in the last hour.
-      const online = u.reg !== false && nowS - (u.last || 0) < 3600;
+      // Online: not deregistered, and heard within the hour.
+      const online = u.reg !== false && nowMs - lastSeen < OFFLINE_MS;
 
       const uk = unitKey(sys, u.unit);
       unitAffChannel.set(uk, chanName);
       if (!ch.users.has(uk)) {
-        ch.users.set(uk, { nick, prefix, role, unitId: u.unit, systemId: sys, affiliated: true, online });
+        ch.users.set(uk, { nick, prefix, role, unitId: u.unit, systemId: sys, affiliated: true, online, lastSeen });
         userCount++;
         if (!online) offlineCount++;
       }
@@ -5262,7 +5282,8 @@ async function bootstrapUnits() {
   }
 
   serverMsg(`Seeded ${seeded} unit nicks from the radios heard`);
-  serverMsg(`${userCount} users loaded across channels (${userCount - offlineCount} online, ${offlineCount} offline)`);
+  serverMsg(`${userCount} users loaded across channels (${userCount - offlineCount} online, ${offlineCount} offline`
+    + `, ${staleCount} left out, not heard in ${idleLabel(cutoff)})`);
   renderNicklist();
   renderTree();
 }
@@ -5591,14 +5612,15 @@ async function fetchTranscriptionsForCalls(paths) {
 function ensureUserInChannel(ch, chanName, systemId, unitId, alphaTag) {
   const uk = unitKey(systemId, unitId);
   if (ch.users.has(uk)) {
-    // Mark online if they're transmitting
+    // Heard now: mark online if they were greyed, and restart the idle clock either way.
     const u = ch.users.get(uk);
+    u.lastSeen = Date.now();
     if (u.online === false) { u.online = true; if (chanName === activeChannel) renderNicklist(); }
     return;
   }
   const nick = resolveNick(systemId, unitId, alphaTag);
   const role = roleForNick(nick);
-  ch.users.set(uk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, online: true });
+  ch.users.set(uk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, online: true, lastSeen: Date.now() });
   if (chanName === activeChannel) renderNicklist();
 }
 
@@ -5873,13 +5895,14 @@ function handleAffiliation(evt) {
   const u = ch.users.get(jk);
   if (!u || !u.affiliated) {
     const role = roleForNick(nick);
-    ch.users.set(jk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, affiliated: true, online: true });
+    ch.users.set(jk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, affiliated: true, online: true, lastSeen: Date.now() });
     addMsg(chanName, {
       ts: ts(), kind: 'join',
       text: `${nick} has joined ${chanName}${ch.tag ? ' [' + ch.tag + ']' : ''}${cameFrom ? ' from ' + cameFrom : ''}`,
     });
   } else {
     u.online = true;
+    u.lastSeen = Date.now();
   }
   if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicklist();
 }
@@ -7052,6 +7075,14 @@ window._ircAudio = {
       onAir: (rec.calls || []).some(c => String(c.id) === callId),
     })),
   }),
+};
+
+// For checking in a console, and for tools/idle-timeout.cjs (the page's variables are inside this
+// module). `users` hands back the live entries, so a check can age a radio and sweep.
+window._ircPresence = {
+  consts: () => ({ idleMs: idleMs(), offlineMs: OFFLINE_MS, sweepMs: SWEEP_MS, label: idleLabel(idleMs()) }),
+  channels: () => [...channels.keys()],
+  users: (chanName) => [...(channels.get(chanName)?.users ?? new Map())],
 };
 
 rec.on('state', (m) => {
