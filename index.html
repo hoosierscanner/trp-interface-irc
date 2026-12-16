@@ -1328,7 +1328,7 @@ html.nerd .statusbar .nerd-btn { font-size: 9px; }
   <button class="mobile-hamburger mobile-users-btn" id="mobile-users-btn" aria-label="Open users">👥</button>
   <span class="lag" id="titlebar-lag"></span>
   <button class="listen-btn" id="sync-btn" disabled>SYNC n/a</button>
-  <button class="listen-btn" id="opts-btn" title="Options: label colors by tag">&#9881; OPTIONS</button>
+  <button class="listen-btn" id="opts-btn" title="Options: colors, transcripts, how long radios stay listed">&#9881; OPTIONS</button>
   <span class="listen-ctl" id="listen-ctl">
     <button class="listen-btn" id="listen-btn" title="Listen live: hear the calls as they happen (the mode picks which channels)"><svg class="listen-glyph" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M2 10V8a6 6 0 0 1 12 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="1.5" y="9" width="3" height="5" rx="1" fill="currentColor"/><rect x="11.5" y="9" width="3" height="5" rx="1" fill="currentColor"/></svg><span id="listen-label">LISTEN</span><span class="listen-count" id="listen-count"></span></button>
     <select class="listen-mode" id="listen-mode" title="What to hear live">
@@ -2429,6 +2429,46 @@ function fillColorsSection(body) {
   body.appendChild(list);
 }
 
+/** How long a radio with nothing heard from it stays in a channel's user list. */
+function fillIdleSection(body) {
+  const cur = idleMs();
+  body.appendChild(optNote(`In use: ${idleLabel(cur)}${cur === IDLE_DEFAULT_MS ? ' — the default' : ''}`));
+  const row = document.createElement('div');
+  row.className = 'tg-field';
+  const input = document.createElement('input');
+  input.className = 'tg-field-input';
+  input.value = idleLabel(cur);
+  input.placeholder = '12h 15m';
+  input.spellcheck = false;
+  const status = document.createElement('span');
+  status.className = 'tg-field-status';
+  const apply = (minutes) => {
+    try {
+      if (minutes) localStorage.setItem('irc_idle_minutes', String(minutes));
+      else localStorage.removeItem('irc_idle_minutes');
+    } catch { /* storage blocked */ }
+    runIdleSweep();            // a shorter cutoff takes radios out now, not in five minutes
+    openOptions();
+  };
+  const save = optButton('Save', () => {
+    const ms = parseIdle(input.value);
+    if (ms == null) {
+      status.textContent = 'needs e.g. 12h 15m';
+      status.style.color = 'var(--danger)';
+      return;
+    }
+    apply(Math.round(clampIdle(ms) / 60000));
+  });
+  input.addEventListener('keydown', (e) => { e.stopPropagation(); if (e.key === 'Enter') save.click(); });
+  row.append(input, save, optButton('Use default', () => apply(0)), status);
+  body.appendChild(row);
+  body.appendChild(optNote('A radio the recorder has not heard from for this long leaves its channel\'s'
+    + ' user list, with one quiet line in the channel. It comes back the moment it is heard again.'));
+  body.appendChild(optNote(`Kept between ${idleLabel(IDLE_MIN_MS)} and ${idleLabel(IDLE_MAX_MS)}: the recorder`
+    + ' only reports radios heard in the last 24 h, so a longer setting would change nothing. Shared with'
+    + ' your other browsers.'));
+}
+
 function fillTranscriptSection(body) {
   const isDefault = TRANSCRIBE_BASE === TRANSCRIBE_DEFAULT;
   body.appendChild(optNote(`In use: ${TRANSCRIBE_BASE} (${transcriptState})${isDefault ? ' — the default, this page\'s own host on port 8767' : ''}`));
@@ -2517,6 +2557,7 @@ function openOptions() {
   scroll.append(
     optSection('colors', 'Label colors by tag (this browser)', true, fillColorsSection),
     optSection('transcripts', 'Transcript server', false, fillTranscriptSection),
+    optSection('idle', 'Radios in the user list', false, fillIdleSection),
     optSection('backup', 'Back up / move settings', false, fillBackupSection));
   box.appendChild(scroll);
   m.appendChild(box);

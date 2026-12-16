@@ -305,6 +305,105 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   check(beforeIgnored === afterIgnored, `no line was written to the ignored channel (${beforeIgnored} -> ${afterIgnored})`);
   check(errs2.length === 0, 'no page errors on the ignored-channel page' + (errs2.length ? ': ' + errs2.slice(0, 2).join(' | ') : ''));
 
+  // ── The cutoff as a setting ──
+  // Back on the first page, which has no cutoff saved.
+  const openOpts = async () => {
+    await p.evaluate(() => document.getElementById('opts-btn').click());
+    await sleep(400);
+  };
+  const idleSection = () => p.evaluate(() => {
+    const labels = [...document.querySelectorAll('#opts-modal .opt-fold')];
+    const lab = labels.find((e) => /Radios in the user list/i.test(e.textContent));
+    return lab ? { found: true, open: /^\u25be/.test(lab.textContent.trim()) } : { found: false, labels: labels.map((e) => e.textContent.trim()) };
+  });
+  const idleField = () => p.evaluate(() => {
+    const secs = [...document.querySelectorAll('#opts-modal .opt-section')];
+    const sec = secs.find((e) => /Radios in the user list/i.test(e.querySelector('.opt-fold')?.textContent || ''));
+    const input = sec && sec.querySelector('.tg-field-input');
+    return input ? { value: input.value, status: sec.querySelector('.tg-field-status')?.textContent || '' } : null;
+  });
+  const typeAndSave = async (text) => {
+    await p.evaluate((t) => {
+      const secs = [...document.querySelectorAll('#opts-modal .opt-section')];
+      const sec = secs.find((e) => /Radios in the user list/i.test(e.querySelector('.opt-fold')?.textContent || ''));
+      const input = sec.querySelector('.tg-field-input');
+      input.value = t;
+      [...sec.querySelectorAll('.opt-btn')].find((b) => b.textContent === 'Save').click();
+    }, text);
+    await sleep(500);
+  };
+  const stored = () => p.evaluate(() => localStorage.getItem('irc_idle_minutes'));
+
+  await openOpts();
+  let sec = await idleSection();
+  check(sec.found, `Options has a "Radios in the user list" section (got ${JSON.stringify(sec.labels || '')})`);
+  if (sec.found && !sec.open) {
+    await p.evaluate(() => [...document.querySelectorAll('#opts-modal .opt-fold')]
+      .find((e) => /Radios in the user list/i.test(e.textContent)).click());
+    await sleep(500);
+  }
+  let field = await idleField();
+  check(field && field.value === '12h 15m', `the field shows the cutoff in use (got ${JSON.stringify(field && field.value)})`);
+  if (!field) {
+    await browser.close();
+    console.log(`\n${fails.length} FAILED`);
+    process.exit(1);
+  }
+
+  // 12. A real value is saved, in minutes, and the page uses it at once.
+  await typeAndSave('6h');
+  check(await stored() === '360', `6h stored as 360 minutes (got ${JSON.stringify(await stored())})`);
+  let c = await p.evaluate(() => window._ircPresence.consts());
+  check(c.idleMs === 21600000 && c.label === '6h', `the page is now on 6h (got ${c.idleMs}, ${JSON.stringify(c.label)})`);
+
+  // 13. Junk changes nothing and says so.
+  await typeAndSave('abc');
+  check(await stored() === '360', `junk left the stored cutoff alone (got ${JSON.stringify(await stored())})`);
+  field = await idleField();
+  check(field && /\S/.test(field.status), `junk is refused with a word about it (got ${JSON.stringify(field && field.status)})`);
+  c = await p.evaluate(() => window._ircPresence.consts());
+  check(c.idleMs === 21600000, `junk left the cutoff in use alone (got ${c.idleMs})`);
+
+  // 14. Out of range is pulled back in, and the field says what it really is.
+  await typeAndSave('1m');
+  check(await stored() === '5', `1m clamped up to 5 minutes (got ${JSON.stringify(await stored())})`);
+  field = await idleField();
+  check(field && field.value === '5m', `the field reads back the clamped value (got ${JSON.stringify(field && field.value)})`);
+  await typeAndSave('99h');
+  check(await stored() === '1440', `99h clamped down to 24 h (got ${JSON.stringify(await stored())})`);
+  field = await idleField();
+  check(field && field.value === '24h', `the field reads back 24h (got ${JSON.stringify(field && field.value)})`);
+
+  // Back to the default, so nothing is left behind in this browser.
+  await p.evaluate(() => {
+    const secs = [...document.querySelectorAll('#opts-modal .opt-section')];
+    const sec = secs.find((e) => /Radios in the user list/i.test(e.querySelector('.opt-fold')?.textContent || ''));
+    [...sec.querySelectorAll('.opt-btn')].find((b) => /default/i.test(b.textContent)).click();
+  });
+  await sleep(500);
+  check(await stored() === null, `"Use default" clears the key (got ${JSON.stringify(await stored())})`);
+  c = await p.evaluate(() => window._ircPresence.consts());
+  check(c.idleMs === 44100000, `and puts the page back on 12 h 15 m (got ${c.idleMs})`);
+
+  // 15. The key must travel to the settings service like every other global setting.
+  const syncable = await p.evaluate(async () => {
+    const src = await (await fetch('index.html')).text();
+    const m = /const SYNC_KEY = (\/[^\n]*?\/);/.exec(src);
+    const skip = /const SYNC_SKIP = new Set\((\[[^\]]*\])\)/.exec(src);
+    const skip2 = /const SETTINGS_SKIP = new Set\((\[[^\]]*\])\)/.exec(src);
+    if (!m || !skip || !skip2) return { parsed: false };
+    // eslint-disable-next-line no-eval
+    const re = eval(m[1]);
+    return {
+      parsed: true,
+      matches: re.test('irc_idle_minutes'),
+      skipped: JSON.parse(skip[1].replace(/'/g, '"')).includes('irc_idle_minutes')
+        || JSON.parse(skip2[1].replace(/'/g, '"')).includes('irc_idle_minutes'),
+    };
+  });
+  check(syncable.parsed && syncable.matches && !syncable.skipped,
+    `irc_idle_minutes is carried by the settings sync (${JSON.stringify(syncable)})`);
+
   await browser.close();
   console.log(fails.length ? `\n${fails.length} FAILED` : '\nall checks passed');
   process.exit(fails.length ? 1 : 0);
