@@ -3699,6 +3699,9 @@ function renameChannel(oldName, newName) {
   // (a rename can come from another browser at any time).
   for (const lc of liveCalls.values()) if (lc.chanName === oldName) lc.chanName = newName;
   for (const lc of awaitingPath) if (lc.chanName === oldName) lc.chanName = newName;
+  // Where each radio is affiliated is keyed by channel name too. Left behind, the old name matches
+  // no channel, so the radio never parts this one and its user list keeps a ghost.
+  for (const [uk, chan] of unitAffChannel) if (chan === oldName) unitAffChannel.set(uk, newName);
 }
 
 /** Build a disambiguated channel suffix for a talkgroup */
@@ -6247,6 +6250,19 @@ function handleCommand(cmd) {
       }
       break;
 
+    case '/radios': {
+      // Every user list emptied and read again from the recorder: what a reload does, without one.
+      let cleared = 0;
+      for (const ch of channels.values()) { cleared += ch.users.size; ch.users.clear(); }
+      unitAffChannel.clear();
+      renderNicklist();
+      renderTree();
+      addMsg(activeChannel, { ts: ts(), kind: 'notice',
+        text: `Cleared ${cleared} radios from the user lists; reading the affiliations again (see *status)` });
+      bootstrapUnits();
+      break;
+    }
+
     case '/reconnect':
       // The recorder's connection reconnects by itself; this reopens the transcript stream.
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: `Recorder: ${rec.connected ? 'connected' : 'reconnecting'} (it reconnects by itself)` });
@@ -6320,6 +6336,7 @@ function handleCommand(cmd) {
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /whois <nick>       — User info' });
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /topic              — Show channel topic' });
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /stats              — Connection, channel and radio stats' });
+      addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /radios             — Empty every user list and read the affiliations again' });
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /fav                — Toggle favorite on current channel' });
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /scan               — Toggle scanner on current channel' });
       addMsg(activeChannel, { ts: ts(), kind: 'notice', text: '  /scanner            — Toggle scanner mode on/off (auto-play paused while listening live)' });

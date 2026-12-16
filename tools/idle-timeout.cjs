@@ -438,6 +438,52 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
   c = await p.evaluate(() => window._ircPresence.consts());
   check(c.idleMs === 44100000, `and puts the page back on 12 h 15 m (got ${c.idleMs})`);
 
+  // 16. A talkgroup renamed while a radio is affiliated to it: the page must still know where that
+  //     radio is, or it never parts the channel and the list keeps a ghost for the whole cutoff.
+  //     Fed as the recorder's own `talkgroupEdited`, which is inbound only and writes nothing back.
+  const RENAMED = 'ZZ RENAMED TG';
+  await affiliate(9990601, 'ZZRENAME', tg, tgName);
+  await sleep(800);
+  const beforeRename = await findUser('ZZRENAME');
+  check(beforeRename != null, `the radio is affiliated before the rename (got ${beforeRename})`);
+  await feed({ type: 'talkgroupEdited', system: shortName, talkgroup: Number(tg), edit: { alphaTag: RENAMED } });
+  await sleep(1200);
+  const renamedChan = await findUser('ZZRENAME');
+  check(renamedChan != null && /ZZ-?RENAMED/i.test(renamedChan),
+    `the channel took the new name and kept the radio (got ${renamedChan})`);
+  await affiliate(9990601, 'ZZRENAME', tg2, tgName2);
+  await sleep(900);
+  const partLines = renamedChan ? (await lines(renamedChan)).filter((l) => l.kind === 'part' && /ZZRENAME/.test(l.text)) : [];
+  check(partLines.length > 0,
+    `the radio parted the renamed channel instead of leaving a ghost (got ${JSON.stringify(partLines)})`);
+  const ghost = renamedChan
+    ? await p.evaluate((c) => window._ircPresence.users(c).some(([, u]) => u.nick === 'ZZRENAME'), renamedChan)
+    : true;
+  check(!ghost, 'and is gone from the renamed channel\'s user list');
+
+  // 17. /radios clears every user list and reads the affiliations again from the recorder.
+  const runCommand = async (cmd) => {
+    await p.evaluate((c) => {
+      const i = document.getElementById('input-field');
+      i.focus();
+      i.value = c;
+      i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    }, cmd);
+    await sleep(500);
+  };
+  await affiliate(9990701, 'ZZWIPED', tg2, tgName2);
+  await sleep(700);
+  check(await findUser('ZZWIPED') != null, 'an invented radio is in a list before the rebuild');
+  await runCommand('/radios');
+  await sleep(9000);
+  const afterReseed = await p.evaluate(() => {
+    let total = 0;
+    for (const name of window._ircPresence.channels()) total += window._ircPresence.users(name).length;
+    return total;
+  });
+  check(await findUser('ZZWIPED') === null, 'the rebuild dropped the invented radio (it is not the recorder\'s)');
+  check(afterReseed > 100, `and read the real affiliations again (${afterReseed} radios listed)`);
+
   // 15. The key must travel to the settings service like every other global setting.
   const syncable = await p.evaluate(async () => {
     const src = await (await fetch('index.html')).text();
