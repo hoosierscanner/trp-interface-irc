@@ -119,6 +119,72 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
     + ` ${seeded.borderline} aged over it since bootstrap, oldest ${(seeded.worstAgeMs / 3600000).toFixed(2)} h,`
     + ` sample ${JSON.stringify(seeded.sample)})`);
 
+  // Tree helpers: a channel is only in the DOM once the search box has revealed it.
+  const badgeOf = (name) => p.evaluate((n) => {
+    const el = window.__item(n);
+    return el ? (el.querySelector('.unread')?.textContent ?? null) : 'no item';
+  }, name);
+  const reveal = async (name) => {
+    await p.evaluate((n) => {
+      const i = document.getElementById('tree-search');
+      i.value = n;
+      i.dispatchEvent(new Event('input', { bubbles: true }));
+    }, name);
+    await sleep(600);
+  };
+  const openChannel = async (name) => {
+    await reveal(name);
+    const ok = await p.evaluate((n) => {
+      const el = window.__item(n);
+      if (!el) return false;
+      el.click();
+      return true;
+    }, name);
+    await sleep(3000);
+    await reveal('');
+    return ok;
+  };
+
+  // 3b. Opening a channel loads its recorded calls, and every radio in them is put in the user list.
+  //     Those are old sightings: stamping them "now" would refill a quiet channel with yesterday's
+  //     radios and keep them for the whole cutoff. Nobody added from history may be newer than the
+  //     newest message in the channel. Radios put there by an affiliation are exempt: they carry
+  //     `affiliated` and are genuinely from now.
+  const opened = await openChannel(tgName2);
+  check(opened, `the second talkgroup's channel could be opened (${tgName2})`);
+  const histChan = await p.evaluate((n) => {
+    const norm = (x) => String(x).toLowerCase().replace(/[^a-z0-9]/g, '');
+    return window._ircPresence.channels().find((c) => norm(c) === norm(n)) || null;
+  }, tgName2);
+  const hist = histChan && await p.evaluate((c) => {
+    const ls = window._ircPresence.lines(c) || [];
+    const times = ls.map((l) => l.tsMs).filter((t) => typeof t === 'number');
+    const newest = times.length ? Math.max(...times) : null;
+    // A radio on the air right now is genuinely heard now: its call shows only a typing indicator
+    // until it concludes, so it has no dated message yet. Everything else stamped later than the
+    // newest message came from history and should not be in the list at all.
+    const onAir = new Set(window._ircPresence.onAir()
+      .filter((a) => a.chan === c).flatMap((a) => a.units.map(Number)));
+    const late = window._ircPresence.users(c)
+      .filter(([, u]) => u.affiliated !== true && !onAir.has(Number(u.unitId)))
+      .map(([, u]) => ({ nick: u.nick, unitId: u.unitId, lastSeen: u.lastSeen }))
+      .map((u) => Object.assign(u, { lateBySec: newest == null ? null : Math.round((u.lastSeen - newest) / 1000) }))
+      // 60 s of slack: a radio heard on the air moments ago is stamped before its call concludes and
+      // writes its (earlier-dated) message. The case this check is for is a QUIET channel, whose
+      // newest message is hours old, so a stamp taken at open time stands out by hours.
+      .filter((u) => newest != null && u.lastSeen > newest + 60000);
+    return { msgs: ls.length, timed: times.length, newestAgoSec: newest == null ? null : Math.round((Date.now() - newest) / 1000),
+      onAir: [...onAir], late: late.slice(0, 3), lateCount: late.length };
+  }, histChan);
+  if (!hist || !hist.timed) {
+    check(false, `the page reports message times, so history stamping can be checked (got ${JSON.stringify(hist)})`);
+  } else {
+    check(hist.lateCount === 0,
+      `nobody loaded from history is stamped later than the channel's newest message`
+      + ` (${hist.lateCount} too new of ${hist.msgs} messages, newest ${hist.newestAgoSec}s ago,`
+      + ` on air ${JSON.stringify(hist.onAir)}, e.g. ${JSON.stringify(hist.late)})`);
+  }
+
   // 4. A radio affiliating now is stamped with now.
   const feed = (obj) => p.evaluate((o) => {
     window.__ws.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(o) }));
@@ -163,19 +229,6 @@ const check = (ok, what) => { console.log((ok ? 'PASS ' : 'FAIL ') + what); if (
     return null;
   }, nick);
   const lines = (chan) => p.evaluate((c) => (window._ircPresence.lines(c) || []).slice(-30), chan);
-  const badgeOf = (name) => p.evaluate((n) => {
-    const el = window.__item(n);
-    return el ? (el.querySelector('.unread')?.textContent ?? null) : 'no item';
-  }, name);
-  const reveal = async (name) => {
-    await p.evaluate((n) => {
-      const i = document.getElementById('tree-search');
-      i.value = n;
-      i.dispatchEvent(new Event('input', { bubbles: true }));
-    }, name);
-    await sleep(600);
-  };
-
   const hasSweep = await p.evaluate(() => typeof (window._ircPresence || {}).sweep === 'function'
     && typeof (window._ircPresence || {}).lines === 'function');
   check(hasSweep, 'the handle offers sweep() and lines()');

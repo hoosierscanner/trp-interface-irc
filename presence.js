@@ -31,6 +31,20 @@ export function parseIdle(text) {
   return ms > 0 ? ms : null;
 }
 
+/** The later of two sightings, ignoring whatever is missing or not a number. History can load out
+ *  of order and an old call must never drag a radio's clock backwards. */
+export function seenAt(existing, seenMs) {
+  const a = Number.isFinite(existing) ? existing : 0;
+  const b = Number.isFinite(seenMs) ? seenMs : 0;
+  return Math.max(a, b);
+}
+
+/** After a gap this long the page cannot trust its user lists: every radio in them looks idle
+ *  because nothing was heard while it slept, so the affiliations have to be read again. */
+export function shouldReseed(gapMs) {
+  return Number.isFinite(gapMs) && gapMs >= OFFLINE_MS;
+}
+
 /** A cutoff held inside the range the page allows. */
 export function clampIdle(ms) {
   return Math.min(IDLE_MAX_MS, Math.max(IDLE_MIN_MS, ms));
@@ -55,7 +69,8 @@ export function sweepUsers(users, now, idleMs) {
       removed.push([key, user]);
       continue;
     }
-    const online = now - user.lastSeen < OFFLINE_MS;
+    // The recorder saying a radio has deregistered outlives the hour: it is off, not merely quiet.
+    const online = !user.deregistered && now - user.lastSeen < OFFLINE_MS;
     if (user.online !== online) { user.online = online; changed++; }
   }
   return { removed, changed };

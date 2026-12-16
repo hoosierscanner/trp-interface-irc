@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   IDLE_DEFAULT_MS, IDLE_MIN_MS, IDLE_MAX_MS, OFFLINE_MS, SWEEP_MS,
-  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers,
+  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed,
 } from '../presence.js';
 
 const T0 = 1_700_000_000_000;
@@ -76,4 +76,39 @@ test('sweepUsers: a radio heard again goes back online', () => {
 test('sweepUsers: nothing to do reports no change', () => {
   const users = new Map([['S:1', user(T0 - 60_000, true)]]);
   assert.deepEqual(sweepUsers(users, T0, IDLE_DEFAULT_MS), { removed: [], changed: 0 });
+});
+
+// ── Review fixes ──
+
+test('seenAt: the later of the two wins, whichever way round', () => {
+  assert.equal(seenAt(T0, T0 - 60_000), T0);
+  assert.equal(seenAt(T0 - 60_000, T0), T0);
+  assert.equal(seenAt(T0, T0), T0);
+});
+test('seenAt: a missing or junk value never moves it backwards', () => {
+  assert.equal(seenAt(undefined, T0), T0);
+  assert.equal(seenAt(0, T0), T0);
+  assert.equal(seenAt(T0, undefined), T0);
+  assert.equal(seenAt(T0, NaN), T0);
+  assert.equal(seenAt(NaN, T0), T0);
+  assert.equal(seenAt(undefined, undefined), 0);
+});
+test('sweepUsers: a deregistered radio stays greyed even though it was heard this minute', () => {
+  const users = new Map([['S:1', { nick: 'N', online: false, lastSeen: T0 - 60_000, deregistered: true }]]);
+  const { removed, changed } = sweepUsers(users, T0, IDLE_DEFAULT_MS);
+  assert.equal(removed.length, 0);
+  assert.equal(changed, 0);
+  assert.equal(users.get('S:1').online, false);
+});
+test('sweepUsers: a deregistered radio still leaves once it is past the cutoff', () => {
+  const users = new Map([['S:1', { nick: 'N', online: false, lastSeen: T0 - IDLE_DEFAULT_MS - 1, deregistered: true }]]);
+  assert.equal(sweepUsers(users, T0, IDLE_DEFAULT_MS).removed.length, 1);
+});
+test('shouldReseed: a gap longer than the offline cutoff means the lists must be read again', () => {
+  assert.equal(shouldReseed(OFFLINE_MS), true);
+  assert.equal(shouldReseed(OFFLINE_MS + 1), true);
+  assert.equal(shouldReseed(OFFLINE_MS - 1), false);
+  assert.equal(shouldReseed(0), false);
+  assert.equal(shouldReseed(-5), false);
+  assert.equal(shouldReseed(NaN), false);
 });

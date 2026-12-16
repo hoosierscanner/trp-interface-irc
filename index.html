@@ -1473,7 +1473,7 @@ import { createSearch, safeSnippet } from "./search.js";
 import { talkerParts, talkersText } from "./talkers.js";
 import {
   IDLE_DEFAULT_MS, IDLE_MIN_MS, IDLE_MAX_MS, OFFLINE_MS, SWEEP_MS, BULK_LINE_LIMIT,
-  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers,
+  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed,
 } from "./presence.js";
 
 // ══════════════════════════════════════════════════════════════
@@ -4803,8 +4803,8 @@ function callsToMessages(calls, chanName, systemId) {
       const srcNick = unitIds.length > 0
         ? resolveNick(sid, unitIds[0], '')
         : (call.tg_alpha_tag || `TG ${call.tgid}`);
-      if (unitIds.length > 0 && ch) ensureUserInChannel(ch, chanName, sid, unitIds[0], '');
       const callTime = call.start_time ? new Date(call.start_time) : new Date();
+      if (unitIds.length > 0 && ch) ensureUserInChannel(ch, chanName, sid, unitIds[0], '', callTime.getTime());
       const dur = call.duration ? fmtDuration(call.duration) : '';
       msgs.push({
         ts: ts(callTime), date: callTime, nick: srcNick, encrypted: true,
@@ -4816,7 +4816,7 @@ function callsToMessages(calls, chanName, systemId) {
         const nick = resolveNick(sid, tx.src, tx.tag);
         const txTime = tx.time ? new Date(tx.time) : (call.start_time ? new Date(call.start_time) : new Date());
         const dur = tx.duration ? fmtDuration(tx.duration) : '';
-        if (ch) ensureUserInChannel(ch, chanName, sid, tx.src, tx.tag);
+        if (ch) ensureUserInChannel(ch, chanName, sid, tx.src, tx.tag, txTime.getTime());
         msgs.push(Object.assign({
           ts: ts(txTime), date: txTime, nick, src: tx.src,
           pos: tx.pos || 0, txDuration: tx.duration || 0,
@@ -5314,7 +5314,8 @@ async function bootstrapUnits() {
       const uk = unitKey(sys, u.unit);
       unitAffChannel.set(uk, chanName);
       if (!ch.users.has(uk)) {
-        ch.users.set(uk, { nick, prefix, role, unitId: u.unit, systemId: sys, affiliated: true, online, lastSeen });
+        ch.users.set(uk, { nick, prefix, role, unitId: u.unit, systemId: sys, affiliated: true, online, lastSeen,
+          deregistered: u.reg === false });
         userCount++;
         if (!online) offlineCount++;
       }
@@ -5650,18 +5651,26 @@ async function fetchTranscriptionsForCalls(paths) {
 }
 
 /** Ensure a unit is in a channel's nicklist */
-function ensureUserInChannel(ch, chanName, systemId, unitId, alphaTag) {
+function ensureUserInChannel(ch, chanName, systemId, unitId, alphaTag, seenMs = Date.now()) {
   const uk = unitKey(systemId, unitId);
+  const now = Date.now();
+  // `seenMs` is when the radio was heard, which for a call out of the history is not now. A radio
+  // whose last word in this channel is older than the cutoff has gone home: reading its old calls
+  // must not put it back in the list, or opening a quiet channel refills it with yesterday.
+  const fresh = now - seenMs < OFFLINE_MS;
   if (ch.users.has(uk)) {
-    // Heard now: mark online if they were greyed, and restart the idle clock either way.
     const u = ch.users.get(uk);
-    u.lastSeen = Date.now();
-    if (u.online === false) { u.online = true; if (chanName === activeChannel) renderNicklist(); }
+    u.lastSeen = seenAt(u.lastSeen, seenMs);
+    if (u.online === false && fresh && !u.deregistered) {
+      u.online = true;
+      if (chanName === activeChannel) renderNicklist();
+    }
     return;
   }
+  if (isIdle(seenMs, now, idleMs())) return;
   const nick = resolveNick(systemId, unitId, alphaTag);
   const role = roleForNick(nick);
-  ch.users.set(uk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, online: true, lastSeen: Date.now() });
+  ch.users.set(uk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, online: fresh, lastSeen: seenMs });
   if (chanName === activeChannel) renderNicklist();
 }
 
@@ -5936,7 +5945,7 @@ function handleAffiliation(evt) {
   const u = ch.users.get(jk);
   if (!u || !u.affiliated) {
     const role = roleForNick(nick);
-    ch.users.set(jk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, affiliated: true, online: true, lastSeen: Date.now() });
+    ch.users.set(jk, { nick, prefix: role === 'op' ? '@' : '', role, unitId, systemId, affiliated: true, online: true, lastSeen: Date.now(), deregistered: false });
     addMsg(chanName, {
       ts: ts(), kind: 'join',
       text: `${nick} has joined ${chanName}${ch.tag ? ' [' + ch.tag + ']' : ''}${cameFrom ? ' from ' + cameFrom : ''}`,
@@ -5944,6 +5953,7 @@ function handleAffiliation(evt) {
   } else {
     u.online = true;
     u.lastSeen = Date.now();
+    u.deregistered = false;
   }
   if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicklist();
 }
@@ -5956,6 +5966,7 @@ function runIdleSweep(now = Date.now()) {
   const cutoff = idleMs();
   const label = idleLabel(cutoff);
   let touched = false;
+  let renderNicks = false;
   for (const [chanName, ch] of channels) {
     if (!ch.users || !ch.users.size) continue;
     const { removed, changed } = sweepUsers(ch.users, now, cutoff);
@@ -5973,8 +5984,11 @@ function runIdleSweep(now = Date.now()) {
         addMsg(chanName, { ts: ts(), kind: 'quit', text: `${user.nick} has quit (idle ${label})` });
       }
     }
-    if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicklist();
+    if (chanName === activeChannel || activeChannel === STARRED_CHANNEL) renderNicks = true;
   }
+  // Once, after the loop: with ★ Starred open the render walks every favorited channel, and a sweep
+  // that empties the page would otherwise do that hundreds of times.
+  if (renderNicks) renderNicklist();
   if (touched) renderTree();
 }
 
@@ -6899,6 +6913,13 @@ rec.on('hello', (m) => {
   } else {
     serverMsg('Reconnected to the recorder');
     catchUpHistory(droppedAt - 60000);
+    // Nothing was heard while the page was away, so every radio in the lists looks idle and the
+    // next sweep would empty them. Read the affiliations again instead; it writes no join lines.
+    const gap = Date.now() - droppedAt;
+    if (shouldReseed(gap)) {
+      serverMsg(`Away for ${idleLabel(gap)}: reading the radios heard again`);
+      bootstrapUnits();
+    }
   }
 });
 
@@ -7157,8 +7178,12 @@ window._ircPresence = {
   consts: () => ({ idleMs: idleMs(), offlineMs: OFFLINE_MS, sweepMs: SWEEP_MS, label: idleLabel(idleMs()) }),
   channels: () => [...channels.keys()],
   users: (chanName) => [...(channels.get(chanName)?.users ?? new Map())],
-  lines: (chanName) => (channels.get(chanName)?.messages ?? []).map((m) => ({ kind: m.kind, text: m.text })),
+  lines: (chanName) => (channels.get(chanName)?.messages ?? [])
+    .map((m) => ({ kind: m.kind, text: m.text, nick: m.nick, tsMs: m.date ? m.date.getTime() : null })),
   sweep: (now) => runIdleSweep(now),
+  // Who is talking this second: a radio on the air is heard now even though its call has no message
+  // in the channel until it concludes.
+  onAir: () => [...liveCalls.values()].map((lc) => ({ chan: lc.chanName, units: (lc.sources || []).slice() })),
 };
 
 rec.on('state', (m) => {
