@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   IDLE_DEFAULT_MS, IDLE_MIN_MS, IDLE_MAX_MS, OFFLINE_MS, SWEEP_MS,
-  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed,
+  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed, isDeregistered,
 } from '../presence.js';
 
 const T0 = 1_700_000_000_000;
@@ -111,4 +111,24 @@ test('shouldReseed: a gap longer than the offline cutoff means the lists must be
   assert.equal(shouldReseed(0), false);
   assert.equal(shouldReseed(-5), false);
   assert.equal(shouldReseed(NaN), false);
+});
+
+// A radio is off only when the recorder has neither a registration nor a current affiliation for it.
+// A missing registration on its own is absence of evidence: after the affiliation registry was reset on
+// 2026-12-16 every radio read reg=false, while aff said the recorder had just heard it affiliate.
+test('isDeregistered: no registration and no affiliation means the radio is off', () => {
+  assert.equal(isDeregistered(false, null), true);
+  assert.equal(isDeregistered(false, undefined), true);
+});
+test('isDeregistered: a current affiliation outranks a missing registration', () => {
+  assert.equal(isDeregistered(false, 1234), false);
+  assert.equal(isDeregistered(false, 0), false);
+});
+test('isDeregistered: a registration on file means the radio is not off', () => {
+  assert.equal(isDeregistered(true, null), false);
+  assert.equal(isDeregistered(true, 1234), false);
+});
+test('isDeregistered: only an explicit false counts as no registration', () => {
+  assert.equal(isDeregistered(undefined, null), false);
+  assert.equal(isDeregistered(null, null), false);
 });

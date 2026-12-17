@@ -57,6 +57,16 @@ export function isIdle(lastSeen, now, idleMs) {
   return now - lastSeen >= idleMs;
 }
 
+/** Is a radio off? Only when the recorder has neither a registration nor a current affiliation for it.
+ *  A missing registration on its own is absence of evidence, not evidence of absence: the recorder
+ *  writes `aff` when it hears a radio affiliate, so a radio carrying one is present whatever the
+ *  registration says. Reading the two as equivalent once greyed out every active radio on a system
+ *  whose registry had been reset, since a reset leaves reg=false everywhere and a registration only
+ *  returns when a radio powers on or changes site. */
+export function isDeregistered(reg, aff) {
+  return reg === false && (aff === null || aff === undefined);
+}
+
 /** One channel's user list against the clock: idle radios are deleted, and every radio left has its
  *  `online` flag set from whether it was heard within the hour. Mutates `users`; returns the ones
  *  removed (with their keys, so the caller can forget where they were) and how many flags flipped. */

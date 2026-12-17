@@ -1473,7 +1473,7 @@ import { createSearch, safeSnippet } from "./search.js";
 import { talkerParts, talkersText } from "./talkers.js";
 import {
   IDLE_DEFAULT_MS, IDLE_MIN_MS, IDLE_MAX_MS, OFFLINE_MS, SWEEP_MS, BULK_LINE_LIMIT,
-  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed,
+  idleLabel, parseIdle, clampIdle, isIdle, sweepUsers, seenAt, shouldReseed, isDeregistered,
 } from "./presence.js";
 
 // ══════════════════════════════════════════════════════════════
@@ -5311,14 +5311,16 @@ async function bootstrapUnits() {
       const nick = resolveNick(sys, u.unit, u.alias);
       const role = roleForNick(nick);
       const prefix = role === 'op' ? '@' : '';
-      // Online: not deregistered, and heard within the hour.
-      const online = u.reg !== false && nowMs - lastSeen < OFFLINE_MS;
+      // Online: not deregistered, and heard within the hour. A radio the recorder still shows
+      // affiliated is not deregistered, whatever its registration says (see isDeregistered).
+      const dereg = isDeregistered(u.reg, u.aff);
+      const online = !dereg && nowMs - lastSeen < OFFLINE_MS;
 
       const uk = unitKey(sys, u.unit);
       unitAffChannel.set(uk, chanName);
       if (!ch.users.has(uk)) {
         ch.users.set(uk, { nick, prefix, role, unitId: u.unit, systemId: sys, affiliated: true, online, lastSeen,
-          deregistered: u.reg === false });
+          deregistered: dereg });
         userCount++;
         if (!online) offlineCount++;
       }
